@@ -1,0 +1,376 @@
+---
+title: "College Scorecard"
+author: "Pranita Khanal, Sajan Tamang, Shishir Aryal"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.width = 8, fig.height = 5)
+```
+
+# Setup
+
+```{r packages}
+# If any package is missing, run this ONCE in the console (not in the Rmd):
+# install.packages(c("tidyverse", "glmnet", "randomForest", "pROC", "knitr"))
+library(tidyverse)
+library(glmnet)
+library(randomForest)
+library(pROC)
+library(knitr)
+library(cluster)
+library(lmtest)
+library(sandwich)
+set.seed(4334)
+```
+
+# Data
+
+```{r load-data}
+# Finds the CSV anywhere inside the project folder (including the unzipped subfolder)
+csv_path <- list.files(recursive = TRUE, full.names = TRUE,
+                       pattern = "^Most-Recent-Cohorts-Institution.*\\.csv$")[1]
+csv_path
+
+keep <- c("UNITID", "INSTNM", "CONTROL", "PREDDEG", "UGDS", "ADM_RATE",
+          "COSTT4_A", "PCTPELL", "PCTFLOAN", "UGDS_WHITE", "PPTUG_EF",
+          "AVGFACSAL", "INEXPFTE", "C150_4", "MD_EARN_WNE_P10", "GRAD_DEBT_MDN")
+
+raw <- read_csv(csv_path,
+                col_select = all_of(keep),
+                na = c("", "NA", "NULL", "PrivacySuppressed", "PS"),
+                guess_max = 10000) %>%
+  mutate(across(-INSTNM, ~ suppressWarnings(as.numeric(.x))))
+
+cat("Institutions in full file:", nrow(raw), "\n")
+
+# Median earnings across ALL institutions (Q2 threshold, per proposal)
+earn_median_all <- median(raw$MD_EARN_WNE_P10, na.rm = TRUE)
+cat("Median 10-yr earnings (all institutions): $", earn_median_all, "\n")
+```
+
+```{r clean-data}
+# Analysis sample: bachelor's-predominant schools with >= 500 undergrads
+df <- raw %>%
+  filter(PREDDEG == 3, UGDS >= 500) %>%
+  transmute(
+    UNITID, INSTNM,
+    control      = factor(CONTROL, levels = 1:3,
+                          labels = c("Public", "PrivateNonprofit", "ForProfit")),
+    log_size     = log(UGDS),
+    adm_rate     = ADM_RATE,
+    cost         = COSTT4_A / 1000,      # cost of attendance, $K
+    pct_pell     = PCTPELL,
+    pct_loan     = PCTFLOAN,
+    pct_white    = UGDS_WHITE,
+    pct_parttime = PPTUG_EF,
+    fac_salary   = AVGFACSAL / 1000,     # avg monthly faculty salary, $K
+    inst_spend   = INEXPFTE / 1000,      # instructional spend per FTE, $K
+    completion   = C150_4,               # 6-yr completion rate
+    earnings     = MD_EARN_WNE_P10,      # median earnings 10 yrs after entry
+    debt         = GRAD_DEBT_MDN         # median debt of completers
+  )
+
+cat("Institutions in analysis sample:", nrow(df), "\n")
+summary(df)
+
+x_vars <- c("control", "log_size", "adm_rate", "cost", "pct_pell", "pct_loan",
+            "pct_white", "pct_parttime", "fac_salary", "inst_spend")
+
+rmse <- function(y, yhat) sqrt(mean((y - yhat)^2))
+r2   <- function(y, yhat) 1 - sum((y - yhat)^2) / sum((y - mean(y))^2)
+```
+
+# Q1 – Regression: What predicts 6-year completion rate?
+
+```{r q1-split}
+d1 <- df %>% select(completion, all_of(x_vars)) %>% drop_na() %>% droplevels()
+cat("Q1 sample size:", nrow(d1), "\n")
+
+idx1   <- sample(nrow(d1), 0.7 * nrow(d1))
+train1 <- d1[idx1, ]
+test1  <- d1[-idx1, ]
+```
+
+## OLS baseline
+
+```{r q1-ols}
+ols1  <- lm(completion ~ ., data = train1)
+summary(ols1)
+p_ols <- predict(ols1, test1)
+```
+
+## Lasso
+
+```{r q1-lasso}
+X_tr <- model.matrix(completion ~ ., train1)[, -1]
+X_te <- model.matrix(completion ~ ., test1)[, -1]
+
+cv_lasso <- cv.glmnet(X_tr, train1$completion, alpha = 1)
+plot(cv_lasso)
+
+# Coefficients at lambda.1se (zero = variable dropped)
+coef(cv_lasso, s = "lambda.1se")
+p_lasso <- as.numeric(predict(cv_lasso, X_te, s = "lambda.1se"))
+```
+
+## Random forest
+
+```{r q1-rf}
+rf1  <- randomForest(completion ~ ., data = train1, ntree = 500, importance = TRUE)
+rf1
+p_rf <- predict(rf1, test1)
+varImpPlot(rf1, type = 1, main = "Q1: Variable importance (completion)")
+```
+
+## Model comparison
+
+```{r q1-results}
+results_q1 <- tibble(
+  model = c("OLS", "Lasso", "Random forest"),
+  RMSE  = c(rmse(test1$completion, p_ols), rmse(test1$completion, p_lasso),
+            rmse(test1$completion, p_rf)),
+  R2    = c(r2(test1$completion, p_ols), r2(test1$completion, p_lasso),
+            r2(test1$completion, p_rf))
+)
+kable(results_q1, digits = 3, caption = "Q1: Test-set performance")
+```
+
+# Q2 – Classification: Above-median earnings?
+
+```{r q2-split}
+d2 <- df %>%
+  mutate(high_earn = factor(ifelse(earnings > earn_median_all, "Above", "Below"),
+                            levels = c("Below", "Above"))) %>%
+  select(high_earn, all_of(x_vars)) %>% drop_na() %>% droplevels()
+
+cat("Q2 sample size:", nrow(d2), "\n")
+table(d2$high_earn)
+round(prop.table(table(d2$high_earn)), 3)
+
+idx2   <- sample(nrow(d2), 0.7 * nrow(d2))
+train2 <- d2[idx2, ]
+test2  <- d2[-idx2, ]
+```
+
+## Logistic regression
+
+```{r q2-logit}
+logit <- glm(high_earn ~ ., data = train2, family = binomial)
+summary(logit)
+
+# Odds ratios
+kable(data.frame(odds_ratio = exp(coef(logit))), digits = 3)
+
+p_logit <- predict(logit, test2, type = "response")
+c_logit <- factor(ifelse(p_logit > 0.5, "Above", "Below"), levels = c("Below", "Above"))
+table(Predicted = c_logit, Actual = test2$high_earn)
+```
+
+```{r}
+exp(coef(logit)["adm_rate"] * 0.1)
+```
+
+
+## Random forest
+
+```{r q2-rf}
+rf2   <- randomForest(high_earn ~ ., data = train2, ntree = 500, importance = TRUE)
+rf2
+p_rf2 <- predict(rf2, test2, type = "prob")[, "Above"]
+c_rf2 <- predict(rf2, test2)
+table(Predicted = c_rf2, Actual = test2$high_earn)
+varImpPlot(rf2, type = 1, main = "Q2: Variable importance (high earnings)")
+```
+
+## Model comparison
+
+```{r q2-results}
+roc_logit <- roc(test2$high_earn, p_logit, levels = c("Below", "Above"), direction = "<")
+roc_rf    <- roc(test2$high_earn, p_rf2,   levels = c("Below", "Above"), direction = "<")
+
+results_q2 <- tibble(
+  model    = c("Logistic", "Random forest"),
+  accuracy = c(mean(c_logit == test2$high_earn), mean(c_rf2 == test2$high_earn)),
+  AUC      = c(as.numeric(auc(roc_logit)), as.numeric(auc(roc_rf)))
+)
+kable(results_q2, digits = 3, caption = "Q2: Test-set performance")
+
+plot(roc_logit, col = "blue", main = "Q2: ROC curves")
+plot(roc_rf, col = "red", add = TRUE)
+legend("bottomright", c("Logistic", "Random forest"), col = c("blue", "red"), lwd = 2)
+```
+
+# Q3 – Clustering: Natural groups of colleges, and how outcomes differ
+
+We cluster on institutional **characteristics only**, then compare outcomes (completion, earnings, debt) across the clusters afterwards.
+
+```{r q3-data}
+clus_vars <- c("log_size", "adm_rate", "cost", "pct_pell",
+               "pct_parttime", "fac_salary", "inst_spend")
+
+d3 <- df %>%
+  select(INSTNM, control, completion, earnings, debt, all_of(clus_vars)) %>%
+  drop_na(all_of(clus_vars))
+
+cat("Q3 sample size:", nrow(d3), "\n")
+
+X3 <- scale(d3[clus_vars])
+dist3 <- dist(X3)
+```
+
+## Choosing k
+
+```{r q3-elbow}
+set.seed(4334)
+wss <- sapply(1:10, function(k) kmeans(X3, k, nstart = 25)$tot.withinss)
+plot(1:10, wss, type = "b", xlab = "k", ylab = "Within-cluster SS", main = "Q3: Elbow")
+```
+
+```{r q3-silhouette}
+set.seed(4334)
+sil <- sapply(2:10, function(k) {
+  km <- kmeans(X3, k, nstart = 25)
+  mean(silhouette(km$cluster, dist3)[, 3])
+})
+plot(2:10, sil, type = "b", xlab = "k", ylab = "Avg silhouette", main = "Q3: Silhouette")
+```
+
+## k-means
+
+```{r q3-kmeans}
+k_final <- 4     # <-- change based on the elbow / silhouette plots above
+
+set.seed(4334)
+km <- kmeans(X3, k_final, nstart = 50)
+d3$cluster <- factor(km$cluster)
+table(d3$cluster)
+```
+
+## PCA for visualization
+
+```{r q3-pca}
+pca <- prcomp(X3)
+summary(pca)                              # variance explained
+kable(round(pca$rotation[, 1:2], 2),
+      caption = "Q3: PC1/PC2 loadings")
+
+as_tibble(pca$x[, 1:2]) %>%
+  mutate(cluster = d3$cluster) %>%
+  ggplot(aes(PC1, PC2, color = cluster)) +
+  geom_point(alpha = 0.6) +
+  labs(title = "Q3: k-means clusters on first two principal components")
+```
+
+## Cluster profiles and outcomes
+
+```{r q3-profiles}
+profiles <- d3 %>%
+  group_by(cluster) %>%
+  summarise(n = n(),
+            across(all_of(clus_vars), ~ round(mean(.x), 2)),
+            med_completion = median(completion, na.rm = TRUE),
+            med_earnings   = median(earnings,   na.rm = TRUE),
+            med_debt       = median(debt,       na.rm = TRUE))
+kable(profiles, caption = "Q3: Cluster profiles (means of characteristics, medians of outcomes)")
+
+kable(table(cluster = d3$cluster, control = d3$control),
+      caption = "Q3: Cluster vs. institution type")
+```
+
+```{r q3-kruskal}
+# Do outcomes differ across clusters?
+kruskal.test(earnings   ~ cluster, data = d3)
+kruskal.test(completion ~ cluster, data = d3)
+kruskal.test(debt       ~ cluster, data = d3)
+```
+
+```{r q3-boxplots}
+d3 %>%
+  pivot_longer(c(completion, earnings, debt), names_to = "outcome") %>%
+  ggplot(aes(cluster, value, fill = cluster)) +
+  geom_boxplot() +
+  facet_wrap(~ outcome, scales = "free_y") +
+  labs(title = "Q3: Outcomes by cluster")
+```
+
+## Hierarchical clustering (Ward)
+
+```{r q3-hclust}
+hc <- hclust(dist3, method = "ward.D2")
+plot(hc, labels = FALSE, main = "Q3: Ward hierarchical clustering")
+rect.hclust(hc, k = k_final)
+
+hc_cl <- cutree(hc, k_final)
+kable(table(kmeans = d3$cluster, hclust = hc_cl),
+      caption = "Q3: Agreement between k-means and Ward clusters")
+```
+
+# Q4 – Inference: Controlling for institution type, do cost and debt go with higher earnings?
+
+Log-log regression, so coefficients on `log_cost` and `log_debt` are elasticities. Standard errors are heteroskedasticity-robust (HC3).
+
+```{r q4-data}
+d4 <- df %>%
+  select(earnings, cost, debt, control, adm_rate, pct_pell, log_size) %>%
+  drop_na() %>% droplevels() %>%
+  mutate(log_earn = log(earnings), log_cost = log(cost), log_debt = log(debt))
+
+cat("Q4 sample size:", nrow(d4), "\n")
+table(d4$control)
+```
+
+## Models with and without interactions
+
+```{r q4-models}
+m0 <- lm(log_earn ~ log_cost + log_debt + control + adm_rate + pct_pell + log_size,
+         data = d4)
+m1 <- lm(log_earn ~ (log_cost + log_debt) * control + adm_rate + pct_pell + log_size,
+         data = d4)
+```
+
+```{r q4-robust-m0}
+# Robust coefficient tests: no interactions
+coeftest(m0, vcov = vcovHC(m0, type = "HC3"))
+```
+
+```{r q4-robust-m1}
+# Robust coefficient tests: with interactions
+coeftest(m1, vcov = vcovHC(m1, type = "HC3"))
+```
+
+## Do the slopes differ by institution type?
+
+```{r q4-joint-test}
+anova(m0, m1)                                      # classical F-test
+waldtest(m0, m1, vcov = vcovHC(m1, type = "HC3"))  # robust version
+```
+
+## Separate slope for each institution type
+
+```{r q4-m2}
+# Each institution type gets its own cost and debt slope (easier to read)
+m2 <- lm(log_earn ~ control + control:log_cost + control:log_debt +
+           adm_rate + pct_pell + log_size, data = d4)
+coeftest(m2, vcov = vcovHC(m2, type = "HC3"))
+# e.g. "controlPublic:log_cost" = elasticity of earnings w.r.t. cost at publics
+```
+
+## Diagnostics and plot
+
+```{r q4-diagnostics}
+par(mfrow = c(2, 2)); plot(m1); par(mfrow = c(1, 1))
+```
+
+```{r q4-plot}
+ggplot(d4, aes(log_cost, log_earn, color = control)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(title = "Q4: Cost vs. earnings by institution type",
+       x = "log(cost of attendance)", y = "log(median earnings)")
+```
